@@ -1,6 +1,6 @@
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
-use laravel::model::{ModelNotFound, create, model, update};
+use laravel::model::{BelongsTo, ModelNotFound, create, model, update};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 
@@ -30,6 +30,31 @@ pub struct AuditEntry {
     #[key]
     pub sequence: i64,
     pub detail: String,
+}
+
+/// A product type, numbered per tenant like a product.
+#[model]
+pub struct ProductType {
+    #[key]
+    pub tenant_id: i64,
+    #[key]
+    pub id: i64,
+    pub name: String,
+}
+
+/// An order line, which refers to its product type through the tenant and the type's id, so it
+/// never reaches another tenant's type.
+#[model]
+pub struct OrderDetail {
+    pub id: i64,
+    pub tenant_id: i64,
+    pub product_type_id: i64,
+    pub note_tenant_id: Option<i64>,
+    pub note_type_id: Option<i64>,
+    #[belongs_to(foreign_key = ["tenant_id", "product_type_id"], owner_key = ["tenant_id", "id"])]
+    pub product_type: BelongsTo<ProductType>,
+    #[belongs_to(foreign_key = ["note_tenant_id", "note_type_id"], owner_key = ["tenant_id", "id"])]
+    pub noted_type: BelongsTo<Option<ProductType>>,
 }
 
 fn app() -> Application {
@@ -66,6 +91,25 @@ async fn create_tables() -> laravel::Result<()> {
             table.big_integer("sequence");
             table.string("detail");
             table.primary(["tenant_id", "user_id", "action", "subject", "sequence"]);
+        })
+        .await?;
+    connection
+        .schema()
+        .create("product_types", |table| {
+            table.big_integer("tenant_id");
+            table.big_integer("id");
+            table.string("name");
+            table.primary(["tenant_id", "id"]);
+        })
+        .await?;
+    connection
+        .schema()
+        .create("order_details", |table| {
+            table.id();
+            table.big_integer("tenant_id");
+            table.big_integer("product_type_id");
+            table.big_integer("note_tenant_id").nullable();
+            table.big_integer("note_type_id").nullable();
         })
         .await
 }
@@ -194,6 +238,94 @@ async fn a_key_may_have_five_columns() -> laravel::Result<()> {
             "tenant_id=1, user_id=7, action=update, subject=invoice, sequence=2"
         );
         assert_eq!(AuditEntry::find(key).await?.unwrap().detail, "amended");
+        Ok(())
+    })
+    .await
+}
+
+/// Each tenant has a product type with id 1, and a second tenant has one with id 2.
+async fn product_types() -> laravel::Result<()> {
+    for (tenant_id, id, name) in [(1, 1, "Hardware"), (2, 1, "Software"), (2, 2, "Services")] {
+        create!(ProductType { tenant_id, id, name }).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn belongs_to_matches_every_key_column() -> laravel::Result<()> {
+    let app = app();
+    app.scope(async || {
+        create_tables().await?;
+        product_types().await?;
+        for (tenant_id, product_type_id, note) in [(1, 1, None), (2, 1, Some((1, 1))), (2, 2, None)] {
+            create!(OrderDetail {
+                tenant_id,
+                product_type_id,
+                note_tenant_id: note.map(|(tenant, _)| tenant),
+                note_type_id: note.map(|(_, id)| id),
+            })
+            .await?;
+        }
+
+        let details = OrderDetail::query()
+            .with(OrderDetail::product_type)
+            .with(OrderDetail::noted_type)
+            .order_by(OrderDetail::id)
+            .get()
+            .await?;
+        let types: Vec<&str> = details.iter().map(|detail| detail.product_type.name.as_str()).collect();
+        assert_eq!(types, ["Hardware", "Software", "Services"]);
+        let noted: Vec<Option<&str>> = details
+            .iter()
+            .map(|detail| detail.noted_type.as_ref().map(|noted| noted.name.as_str()))
+            .collect();
+        assert_eq!(noted, [None, Some("Hardware"), None]);
+
+        let mut detail = OrderDetail::find(2).await?.unwrap();
+        detail.load(OrderDetail::product_type).await?;
+        assert_eq!(detail.product_type.name, "Software");
+
+        let software = OrderDetail::query()
+            .has_where(OrderDetail::product_type, ProductType::name.eq("Software"))
+            .pluck(OrderDetail::id)
+            .await?;
+        assert_eq!(software, [2]);
+        let noted = OrderDetail::query()
+            .has(OrderDetail::noted_type)
+            .pluck(OrderDetail::id)
+            .await?;
+        assert_eq!(noted, [2]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn create_sets_every_foreign_key_column() -> laravel::Result<()> {
+    let app = app();
+    app.scope(async || {
+        create_tables().await?;
+        product_types().await?;
+
+        let services = ProductType::find((2, 2)).await?.unwrap();
+        let detail = create!(OrderDetail { product_type: services }).await?;
+        assert_eq!((detail.tenant_id, detail.product_type_id), (2, 2));
+        assert_eq!(detail.product_type.name, "Services");
+
+        let detail = create!(OrderDetail {
+            product_type: ProductType {
+                tenant_id: 3,
+                id: 1,
+                name: "Consulting"
+            }
+        })
+        .await?;
+        assert_eq!((detail.tenant_id, detail.product_type_id), (3, 1));
+        assert_eq!(detail.product_type.name, "Consulting");
+        assert_eq!(
+            ProductType::find((3, 1)).await?.map(|kind| kind.name),
+            Some("Consulting".to_owned())
+        );
         Ok(())
     })
     .await

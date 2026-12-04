@@ -62,6 +62,70 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The parent of a `#[belongs_to]` relation with a composite key, which several foreign key
+/// columns read: a model, or a create that the first column to resolve makes.
+#[doc(hidden)]
+pub struct ParentCell<N> {
+    held: Arc<Mutex<Option<N>>>,
+    pending: Arc<Mutex<Option<BoxFuture<'static, Result<N>>>>>,
+    /// Whether a column's value already makes the parent, so the others only read it.
+    claimed: std::cell::Cell<bool>,
+}
+
+impl<N> std::fmt::Debug for ParentCell<N> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ParentCell")
+            .field("held", &lock(&self.held).is_some())
+            .field("pending", &lock(&self.pending).is_some())
+            .finish()
+    }
+}
+
+impl<N: Model> ParentCell<N> {
+    fn new(parent: Parent<N>) -> Self {
+        let (held, pending) = match parent {
+            Parent::Model(parent) => (Some(parent), None),
+            Parent::Later(create) => (None, Some(create)),
+        };
+        Self {
+            held: Arc::new(Mutex::new(held)),
+            pending: Arc::new(Mutex::new(pending)),
+            claimed: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Sets `column` to `value` of the parent, now for a model, or when the row's values resolve
+    /// for a parent that a create makes.
+    pub fn set<M: Model, C: ColumnsOf<M>>(&self, values: &mut Assignments<M>, column: C, value: fn(&N) -> C::Value)
+    where
+        C::Value: Send + 'static,
+    {
+        if let Some(parent) = lock(&self.held).as_ref() {
+            values.__set(column, value(parent));
+            return;
+        }
+        let creates_row = lock(&self.pending).is_some() && !self.claimed.replace(true);
+        let held = Arc::clone(&self.held);
+        let pending = Arc::clone(&self.pending);
+        values.push(
+            column,
+            async move {
+                let create = lock(&pending).take();
+                if let Some(create) = create {
+                    let parent = create.await?;
+                    *lock(&held) = Some(parent);
+                }
+                lock(&held)
+                    .as_ref()
+                    .map(value)
+                    .ok_or_else(|| crate::error::fail("the parent of a composite `#[belongs_to]` wasn't created"))
+            },
+            creates_row,
+        );
+    }
+}
+
 /// A model that a struct literal nested in `create!` creates, such as `Comment { .. }` in a post's
 /// `comments` field.
 ///
@@ -160,6 +224,35 @@ impl<M: Model> CreateBuilder<M> {
             Some(parent) if foreign.get(model).key() == Some(owner.get(&parent)) => {
                 field(model).fill(vec![(parent, ())], relation)
             }
+            _ => Ok(()),
+        }));
+        self
+    }
+
+    /// Sets the foreign key columns of a `#[belongs_to]` relation with a composite key from
+    /// `parent`, and puts the parent into the relation's `field`.
+    ///
+    /// `columns` sets each foreign key column from the parent through [`ParentCell::set`], and
+    /// `matches` says whether a created row still refers to the parent. When `parent` is a create,
+    /// the first column's value creates it, and the other columns read it.
+    #[doc(hidden)]
+    pub fn belongs_to_columns<N, S>(
+        mut self,
+        parent: Parent<N>,
+        columns: fn(&mut Assignments<M>, &ParentCell<N>),
+        matches: fn(&M, &N) -> bool,
+        field: fn(&mut M) -> &mut S,
+        relation: &'static str,
+    ) -> Self
+    where
+        N: Model,
+        S: Slot<N, Join = ()>,
+    {
+        let cell = ParentCell::new(parent);
+        columns(&mut self.values, &cell);
+        let held = cell.held;
+        self.holds.push(Box::new(move |model| match lock(&held).take() {
+            Some(parent) if matches(model, &parent) => field(model).fill(vec![(parent, ())], relation),
             _ => Ok(()),
         }));
         self

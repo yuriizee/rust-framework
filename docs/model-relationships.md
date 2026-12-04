@@ -161,6 +161,15 @@ If your table uses non-standard column names, specify them explicitly. `foreign_
 pub author: BelongsTo<User>,
 ```
 
+When the related model has a composite key, or the reference spans several columns, list the columns of both sides pair by pair. Here, an order line refers to its product type through the tenant and the type's id, so it never reaches another tenant's type:
+
+```rust
+#[belongs_to(foreign_key = ["tenant_id", "product_type_id"], owner_key = ["tenant_id", "id"])]
+pub product_type: BelongsTo<ProductType>,
+```
+
+Each pair of columns has the same type. When any foreign key column is an `Option`, declare the relation `BelongsTo<Option<ProductType>>`: it holds no model while any of those columns is `NULL`. Eager loading, `has`, `has_where`, and `create!` work as with a single column.
+
 <a name="belongs-to-many"></a>
 ### Belongs to many
 

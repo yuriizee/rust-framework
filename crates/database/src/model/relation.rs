@@ -1705,6 +1705,32 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
         }
     }
 
+    /// Declares a `#[belongs_to]` relation with a composite key, where the parent's `foreign`
+    /// columns hold the values of the related model's `owner_columns`, which `owner` reads as the
+    /// key. Each pair of columns has one type, which `owner` and `parent_key` check.
+    pub const fn belongs_to_columns(
+        name: &'static str,
+        foreign: &'static [&'static str],
+        parent_key: fn(&P) -> Option<K>,
+        owner: fn(&N) -> K,
+        owner_columns: &'static [&'static str],
+        field: fn(&mut P) -> &mut S,
+        set: SetParent<P, N>,
+    ) -> Self {
+        let _ = owner;
+        Self {
+            name,
+            kind: Kind::BelongsTo(set),
+            parent_columns: foreign,
+            parent_key,
+            related_columns: owner_columns,
+            field,
+            of_many: None,
+            filter: None,
+            related: PhantomData,
+        }
+    }
+
     /// Declares a `#[belongs_to_many]` relation, where the rows of `join` link the parent's
     /// `parent` column to the related model's `related` column.
     pub const fn belongs_to_many(
@@ -2342,6 +2368,13 @@ fn on_parents<P: Model, N>(query: Builder<N>, parents: &[&mut P]) -> Builder<N> 
         Some(parent) => parent.__connection().relate(query),
         None => query,
     }
+}
+
+/// Whether the parent that `key` reads from `model` is `related`, whose key `owner` reads. The
+/// functions also check that a composite `#[belongs_to]` compares columns of the same types.
+#[doc(hidden)]
+pub fn __same_parent<P, N, K: PartialEq>(key: fn(&P) -> Option<K>, owner: fn(&N) -> K, model: &P, related: &N) -> bool {
+    key(model).is_some_and(|key| key == owner(related))
 }
 
 /// Returns the column `name` of `table`, or for several names the row value of those columns.

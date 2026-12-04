@@ -39,7 +39,7 @@ pub use self::aggregate::{Numeric, Ordered, RelationCount};
 pub use self::column::{__Date, __Json, __Text, __Time, __Vector, QueryTable};
 pub use self::column::{Column, ComparableList, ComparableTo};
 #[doc(hidden)]
-pub use self::create::{__Related, __create_many, __require_columns, CreateBuilder, Parent};
+pub use self::create::{__Related, __create_many, __require_columns, CreateBuilder, Parent, ParentCell};
 pub use self::create::{CreateMany, IntoCreate, IntoParent, IntoRow, Replica};
 #[doc(hidden)]
 pub use self::embed::{
@@ -83,7 +83,7 @@ pub use self::relation::__Counts;
 #[doc(hidden)]
 pub use self::relation::{
     __BelongsTo, __Has, __HasMany, __PicksOrOwns, __Reaches, __ReachesRows, __RelationMethod, __hop, __load,
-    __method_id, AnyRelation, Definition, Hop, Inverse, JoinMorph, JoinTable, OfMany,
+    __method_id, __same_parent, AnyRelation, Definition, Hop, Inverse, JoinMorph, JoinTable, OfMany,
 };
 pub use self::relation::{
     Eager, ForeignKey, IntoAggregate, IntoCount, IntoEager, IntoHas, ModelList, Relation, RelationQuery,

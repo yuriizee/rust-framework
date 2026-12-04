@@ -181,6 +181,8 @@ pub(crate) struct Relation {
     /// `BelongsToMany<Role, Membership>`.
     join: Option<TokenStream>,
     options: Options,
+    /// The options given a list of column names, such as `foreign_key = ["tenant_id", "product_id"]`.
+    lists: Lists,
     /// The related model's `#[morph_to]` relation that a `#[morph_one]` or `#[morph_many]`
     /// attribute names, such as `Comment::commentable`.
     morph_to: Option<TokenStream>,
@@ -241,6 +243,7 @@ impl Relation {
         };
         let Attribute {
             options,
+            lists,
             paths,
             of_many,
             filter,
@@ -312,6 +315,7 @@ impl Relation {
             optional,
             join,
             options,
+            lists,
             morph_to,
             through,
             of_many,
@@ -438,6 +442,30 @@ impl Relation {
         let field = ident.unraw().to_string();
         let create = quote!(<#related as ::laravel::model::Model>::Create);
         Ok(match self.kind {
+            Kind::BelongsTo if let Some((foreign, owner)) = self.composite(columns)? => {
+                let fields: Vec<String> = foreign
+                    .iter()
+                    .map(|column| format!("`{}`", column.ident.unraw()))
+                    .collect();
+                let doc = format!(
+                    "Set {} to the key of the `{field}` model, or of the one that a create of it makes first.",
+                    fields.join(", ")
+                );
+                let create = self.composite_create(
+                    model,
+                    &foreign,
+                    &owner,
+                    quote!(::laravel::model::IntoParent::__parent(#ident)),
+                );
+                let setter = quote! {
+                    #[doc = #doc]
+                    #vis fn #ident(self, #ident: impl ::laravel::model::IntoParent<#related>) -> Self {
+                        let __laravel_create = self.0;
+                        Self(#create)
+                    }
+                };
+                (setter, None)
+            }
             Kind::BelongsTo => {
                 let foreign = &self.foreign_key(columns)?.ident;
                 let owner = self.owner()?;
@@ -523,7 +551,7 @@ impl Relation {
     /// For a `#[belongs_to]` relation, the lookup that `Model::__inverse` runs to find it from its
     /// related model and foreign key.
     pub(crate) fn inverse_lookup(&self, model: &Ident, columns: &[Column]) -> syn::Result<Option<TokenStream>> {
-        if self.kind != Kind::BelongsTo {
+        if self.kind != Kind::BelongsTo || self.composite(columns)?.is_some() {
             return Ok(None);
         }
         let related = &self.related;
@@ -676,7 +704,10 @@ impl Relation {
     /// The columns that a `#[belongs_to]` or `#[morph_to]` relation's setter sets.
     pub(crate) fn sets_columns<'a>(&self, columns: &'a [Column]) -> Vec<&'a Column> {
         match self.kind {
-            Kind::BelongsTo => self.foreign_key(columns).into_iter().collect(),
+            Kind::BelongsTo => match self.composite(columns) {
+                Ok(Some((foreign, _))) => foreign,
+                _ => self.foreign_key(columns).into_iter().collect(),
+            },
             Kind::MorphTo => self
                 .morph_columns(columns)
                 .map(|(morph, key)| vec![morph, key])
@@ -727,6 +758,129 @@ impl Relation {
     /// The relation's name in messages, such as `User::posts`.
     fn name(&self, model: &Ident) -> LitStr {
         LitStr::new(&format!("{model}::{}", self.ident.unraw()), self.ident.span())
+    }
+
+    fn list(&self, name: &str) -> Option<&[LitStr]> {
+        self.lists
+            .iter()
+            .find(|(option, _)| option == name)
+            .map(|(_, names)| names.as_slice())
+    }
+
+    /// For a `#[belongs_to]` relation with a composite key, its foreign key columns and the related
+    /// model's owner key fields, pair by pair, or `None` for a relation with a key of one column.
+    fn composite<'a>(&self, columns: &'a [Column]) -> syn::Result<Option<(Vec<&'a Column>, Vec<Ident>)>> {
+        let (foreign, owner) = match (self.list("foreign_key"), self.list("owner_key")) {
+            (None, None) => return Ok(None),
+            (Some(foreign), Some(owner)) => (foreign, owner),
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &self.ident,
+                    "a `#[belongs_to]` with a composite key lists its columns in both `foreign_key = [..]` and \
+                     `owner_key = [..]`, pair by pair",
+                ));
+            }
+        };
+        if foreign.len() != owner.len() {
+            return Err(syn::Error::new_spanned(
+                &self.ident,
+                "`foreign_key` and `owner_key` list the same number of columns, pair by pair",
+            ));
+        }
+        if foreign.len() < 2 || foreign.len() > 8 {
+            return Err(syn::Error::new_spanned(
+                &self.ident,
+                "a composite key lists two to eight columns; name one column as `foreign_key = \"..\"`",
+            ));
+        }
+        let field = self.ident.unraw().to_string();
+        let foreign = foreign
+            .iter()
+            .map(|name| {
+                columns
+                    .iter()
+                    .find(|column| column.ident.unraw() == name.value())
+                    .ok_or_else(|| {
+                        syn::Error::new_spanned(
+                            name,
+                            format!(
+                                "`#[belongs_to]` on `{field}` needs its foreign key field `{}`",
+                                name.value()
+                            ),
+                        )
+                    })
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
+        let optional = foreign.iter().any(|column| column.optional);
+        if optional != self.optional {
+            let message = if optional {
+                format!(
+                    "a foreign key field of `{field}` is an `Option`, so the relation can be empty: make it `BelongsTo<Option<{}>>`",
+                    self.related_name
+                )
+            } else {
+                format!(
+                    "no foreign key field of `{field}` is an `Option`, so the relation is never empty: make it `BelongsTo<{}>`",
+                    self.related_name
+                )
+            };
+            return Err(syn::Error::new_spanned(&self.ty, message));
+        }
+        let owner = owner.iter().map(syntax::field_ident).collect::<syn::Result<Vec<_>>>()?;
+
+        Ok(Some((foreign, owner)))
+    }
+
+    /// For a `#[belongs_to]` relation with a composite key, the function that reads the parent's
+    /// key from its foreign key fields, or `None` when one of them holds none.
+    fn composite_parent_key(model: &Ident, foreign: &[&Column]) -> TokenStream {
+        let fields = foreign.iter().map(|column| &column.ident);
+        quote! {
+            |__laravel_model: &#model| (|| ::core::option::Option::Some((
+                #(::core::clone::Clone::clone(::laravel::model::ForeignKey::key(&__laravel_model.#fields)?),)*
+            )))()
+        }
+    }
+
+    /// For a `#[belongs_to]` relation with a composite key, the function that reads the key from
+    /// the related model's owner key fields.
+    fn composite_owner(&self, owner: &[Ident]) -> TokenStream {
+        let related = &self.related;
+        quote! {
+            |__laravel_related: &#related| (#(::core::clone::Clone::clone(&__laravel_related.#owner),)*)
+        }
+    }
+
+    /// For a `#[belongs_to]` relation with a composite key, the create builder call that sets its
+    /// foreign key columns from `parent`, a `Parent` of the related model.
+    fn composite_create(
+        &self,
+        model: &Ident,
+        foreign: &[&Column],
+        owner: &[Ident],
+        parent: TokenStream,
+    ) -> TokenStream {
+        let Self { ident, related, .. } = self;
+        let name = self.name(model);
+        let fields = foreign.iter().map(|column| &column.ident);
+        let parent_key = Self::composite_parent_key(model, foreign);
+        let owner_key = self.composite_owner(owner);
+        quote! {
+            ::laravel::model::CreateBuilder::belongs_to_columns(
+                __laravel_create,
+                #parent,
+                |__laravel_values, __laravel_cell| {
+                    #(__laravel_cell.set(__laravel_values, #model::#fields, |__laravel_related: &#related| {
+                        ::laravel::model::ForeignKey::__from_key(::core::clone::Clone::clone(&__laravel_related.#owner))
+                    });)*
+                },
+                |__laravel_model, __laravel_related| {
+                    ::laravel::model::__same_parent(#parent_key, #owner_key, __laravel_model, __laravel_related)
+                },
+                |__laravel_model| &mut __laravel_model.#ident,
+                #name,
+            )
+        }
     }
 
     fn option(&self, name: &str) -> Option<&LitStr> {
@@ -784,6 +938,23 @@ impl Relation {
         };
 
         Ok(match self.kind {
+            Kind::BelongsTo if let Some((foreign, owner)) = self.composite(columns)? => {
+                let names = foreign.iter().map(|column| &column.name);
+                let parent_key = Self::composite_parent_key(model, &foreign);
+                let owner_key = self.composite_owner(&owner);
+                let create = self.composite_create(model, &foreign, &owner, quote!(__laravel_parent));
+                quote! {
+                    #definition::belongs_to_columns(
+                        #name,
+                        &[#(#names),*],
+                        #parent_key,
+                        #owner_key,
+                        &[#(#related::#owner.name()),*],
+                        #field,
+                        |__laravel_create, __laravel_parent| #create,
+                    )
+                }
+            }
             Kind::BelongsTo => {
                 let foreign = self.foreign_key(columns)?;
                 let foreign_name = &foreign.name;
@@ -958,7 +1129,7 @@ impl Relation {
         columns: &[Column],
     ) -> syn::Result<Option<(TokenStream, TokenStream)>> {
         // A relation that picks one of many rows doesn't say which rows a parent owns.
-        if self.kind == Kind::MorphTo || self.of_many.is_some() {
+        if self.kind == Kind::MorphTo || self.of_many.is_some() || self.composite(columns)?.is_some() {
             return Ok(None);
         }
         let field = self.ident.unraw().to_string();
@@ -1073,11 +1244,15 @@ impl Relation {
 /// A relation attribute's options, each with its value.
 type Options = Vec<(String, LitStr)>;
 
+/// A relation attribute's options whose values are lists of column names.
+type Lists = Vec<(String, Vec<LitStr>)>;
+
 /// What a relation attribute holds: the paths it names first, such as `Comment::commentable` in
 /// `#[morph_many(Comment::commentable)]`, its options, such as `foreign_key = "author_id"`, its
 /// `latest_of_many`, `oldest_of_many`, or `of_many` option, and its `filter`.
 struct Attribute {
     options: Options,
+    lists: Lists,
     paths: Vec<syn::Path>,
     of_many: Option<OfMany>,
     filter: Option<syn::Expr>,
@@ -1087,6 +1262,7 @@ impl Attribute {
     fn parse(kind: Kind, attr: &syn::Attribute) -> syn::Result<Self> {
         let mut parsed = Self {
             options: Vec::new(),
+            lists: Vec::new(),
             paths: Vec::new(),
             of_many: None,
             filter: None,
@@ -1153,10 +1329,28 @@ impl Attribute {
                 parsed.filter = Some(meta.value()?.parse()?);
                 return Ok(());
             }
-            if parsed.options.iter().any(|(existing, _)| *existing == option) {
+            let given = parsed.options.iter().map(|(existing, _)| existing);
+            if given
+                .chain(parsed.lists.iter().map(|(existing, _)| existing))
+                .any(|existing| *existing == option)
+            {
                 return Err(meta.error(format!("`{option}` is given twice")));
             }
-            parsed.options.push((option, meta.value()?.parse()?));
+            let value = meta.value()?;
+            if value.peek(syn::token::Bracket) {
+                if kind != Kind::BelongsTo || !["foreign_key", "owner_key"].contains(&option.as_str()) {
+                    return Err(meta.error(format!(
+                        "`{option}` names one column here; only a `#[belongs_to]` relation's `foreign_key` and \
+                         `owner_key` take a list of columns, for a composite key"
+                    )));
+                }
+                let content;
+                syn::bracketed!(content in value);
+                let names = Punctuated::<LitStr, Token![,]>::parse_terminated(&content)?;
+                parsed.lists.push((option, names.into_iter().collect()));
+                return Ok(());
+            }
+            parsed.options.push((option, value.parse()?));
             Ok(())
         })?;
         if parsed.paths.len() < kind.paths() {
