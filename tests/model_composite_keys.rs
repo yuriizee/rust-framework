@@ -31,7 +31,6 @@ pub struct AuditEntry {
     pub detail: String,
 }
 
-/// A product type, numbered per tenant like a product.
 #[model]
 pub struct ProductType {
     #[key]
@@ -45,8 +44,6 @@ pub struct ProductType {
     pub note: HasOne<Option<OrderDetail>>,
 }
 
-/// An order line, which refers to its product type through the tenant and the type's id, so it
-/// never reaches another tenant's type.
 #[model]
 pub struct OrderDetail {
     pub id: i64,
@@ -237,7 +234,6 @@ async fn a_key_may_have_five_columns(app: Application) -> laravel::Result<()> {
     .await
 }
 
-/// Each tenant has a product type with id 1, and a second tenant has one with id 2.
 async fn product_types() -> laravel::Result<()> {
     for (tenant_id, id, name) in [(1, 1, "Hardware"), (2, 1, "Software"), (2, 2, "Services")] {
         create!(ProductType { tenant_id, id, name }).await?;
@@ -382,8 +378,6 @@ async fn has_many_matches_every_key_column(app: Application) -> laravel::Result<
         assert_eq!((detail.tenant_id, detail.product_type_id), (2, 1));
         assert_eq!(software.order_details().count().await?, 3);
 
-        // A nested create fills every foreign key column of each line, and each line holds the
-        // type it was created with.
         let created = create!(ProductType {
             tenant_id: 3,
             id: 1,
