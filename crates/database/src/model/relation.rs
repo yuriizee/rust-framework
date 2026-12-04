@@ -2307,7 +2307,7 @@ where
     fn inverse(&self) -> Option<Inverse<N, P>> {
         match &self.kind {
             Kind::Has { morph: Some(morph), .. } => Some(Inverse::MorphTo(morph.hold)),
-            Kind::Has { morph: None, .. } => N::__inverse(TypeId::of::<P>(), single(self.related_columns)?)?
+            Kind::Has { morph: None, .. } => N::__inverse(TypeId::of::<P>(), self.related_columns)?
                 .downcast_ref::<&'static dyn AnyRelation<N, P>>()
                 .copied()
                 .map(Inverse::BelongsTo),
@@ -2467,14 +2467,6 @@ fn row_items(expr: &Expr) -> Vec<Expr> {
     match &expr.0 {
         ExprKind::Row(items) => items.clone(),
         _ => vec![expr.clone()],
-    }
-}
-
-/// The only name of `names`, or `None` for several.
-fn single(names: &'static [&'static str]) -> Option<&'static str> {
-    match names {
-        [name] => Some(name),
-        _ => None,
     }
 }
 

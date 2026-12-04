@@ -433,7 +433,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
         quote! {
             fn __inverse(
                 __laravel_parent: ::core::any::TypeId,
-                __laravel_column: &str,
+                __laravel_columns: &[&str],
             ) -> ::core::option::Option<&'static dyn ::core::any::Any> {
                 #(#inverse_lookups)*
                 ::core::option::Option::None

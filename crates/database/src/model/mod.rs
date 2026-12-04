@@ -132,9 +132,9 @@ pub trait Model:
     }
 
     /// Returns the `#[belongs_to]` relation to the `parent` model through the foreign key
-    /// `column`, as a `&'static dyn AnyRelation<Self, P>`.
+    /// `columns`, as a `&'static dyn AnyRelation<Self, P>`.
     #[doc(hidden)]
-    fn __inverse(_parent: TypeId, _column: &str) -> Option<&'static dyn Any> {
+    fn __inverse(_parent: TypeId, _columns: &[&str]) -> Option<&'static dyn Any> {
         None
     }
 

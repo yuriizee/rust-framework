@@ -1,3 +1,4 @@
+use crate::support::on_each_database;
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
 use laravel::model::{BelongsTo, HasMany, HasOne, ModelNotFound, create, model, update};
@@ -61,9 +62,7 @@ pub struct OrderDetail {
     pub noted_type: BelongsTo<Option<ProductType>>,
 }
 
-fn app() -> Application {
-    let mut connection = ConnectionConfig::new("sqlite::memory:");
-    connection.max_connections = 1;
+fn app(connection: ConnectionConfig) -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_config(move |config, _| {
@@ -145,9 +144,7 @@ async fn names() -> laravel::Result<Vec<(i64, String)>> {
         .collect())
 }
 
-#[tokio::test]
-async fn writes_match_every_key_column() -> laravel::Result<()> {
-    let app = app();
+async fn writes_match_every_key_column(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         create_tables().await?;
         let (mut first, second) = two_tenants().await?;
@@ -179,9 +176,7 @@ async fn writes_match_every_key_column() -> laravel::Result<()> {
     .await
 }
 
-#[tokio::test]
-async fn finds_take_the_key_struct_or_a_tuple() -> laravel::Result<()> {
-    let app = app();
+async fn finds_take_the_key_struct_or_a_tuple(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         create_tables().await?;
         two_tenants().await?;
@@ -213,9 +208,7 @@ async fn finds_take_the_key_struct_or_a_tuple() -> laravel::Result<()> {
     .await
 }
 
-#[tokio::test]
-async fn a_key_may_have_five_columns() -> laravel::Result<()> {
-    let app = app();
+async fn a_key_may_have_five_columns(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         create_tables().await?;
         let entry = |sequence: i64, detail: &str| {
@@ -255,9 +248,7 @@ async fn product_types() -> laravel::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn belongs_to_matches_every_key_column() -> laravel::Result<()> {
-    let app = app();
+async fn belongs_to_matches_every_key_column(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         create_tables().await?;
         product_types().await?;
@@ -304,9 +295,7 @@ async fn belongs_to_matches_every_key_column() -> laravel::Result<()> {
     .await
 }
 
-#[tokio::test]
-async fn create_sets_every_foreign_key_column() -> laravel::Result<()> {
-    let app = app();
+async fn create_sets_every_foreign_key_column(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         create_tables().await?;
         product_types().await?;
@@ -335,9 +324,7 @@ async fn create_sets_every_foreign_key_column() -> laravel::Result<()> {
     .await
 }
 
-#[tokio::test]
-async fn has_many_matches_every_key_column() -> laravel::Result<()> {
-    let app = app();
+async fn has_many_matches_every_key_column(app: Application) -> laravel::Result<()> {
     app.scope(async || {
         create_tables().await?;
         product_types().await?;
@@ -397,7 +384,38 @@ async fn has_many_matches_every_key_column() -> laravel::Result<()> {
         let detail = create!(software.order_details() {}).await?;
         assert_eq!((detail.tenant_id, detail.product_type_id), (2, 1));
         assert_eq!(software.order_details().count().await?, 3);
+
+        // A nested create fills every foreign key column of each line, and each line holds the
+        // type it was created with.
+        let created = create!(ProductType {
+            tenant_id: 3,
+            id: 1,
+            name: "Consulting",
+            order_details: [OrderDetail {}, OrderDetail {}],
+        })
+        .await?;
+        let lines: Vec<(i64, i64, &str)> = created
+            .order_details
+            .iter()
+            .map(|detail| {
+                (
+                    detail.tenant_id,
+                    detail.product_type_id,
+                    detail.product_type.name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(lines, [(3, 1, "Consulting"), (3, 1, "Consulting")]);
         Ok(())
     })
     .await
+}
+
+on_each_database! {
+    writes_match_every_key_column => "laravel_composite_writes",
+    finds_take_the_key_struct_or_a_tuple => "laravel_composite_finds",
+    a_key_may_have_five_columns => "laravel_composite_five_columns",
+    belongs_to_matches_every_key_column => "laravel_composite_belongs_to",
+    create_sets_every_foreign_key_column => "laravel_composite_create_parent",
+    has_many_matches_every_key_column => "laravel_composite_has_many",
 }

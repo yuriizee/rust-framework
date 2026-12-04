@@ -551,14 +551,17 @@ impl Relation {
     /// For a `#[belongs_to]` relation, the lookup that `Model::__inverse` runs to find it from its
     /// related model and foreign key.
     pub(crate) fn inverse_lookup(&self, model: &Ident, columns: &[Column]) -> syn::Result<Option<TokenStream>> {
-        if self.kind != Kind::BelongsTo || self.composite(columns)?.is_some() {
+        if self.kind != Kind::BelongsTo {
             return Ok(None);
         }
         let related = &self.related;
-        let foreign = &self.foreign_key(columns)?.name;
+        let foreign: Vec<&LitStr> = match self.composite(columns)? {
+            Some((foreign, _)) => foreign.into_iter().map(|column| &column.name).collect(),
+            None => vec![&self.foreign_key(columns)?.name],
+        };
         let static_name = self.static_name(model);
         Ok(Some(quote! {
-            if __laravel_parent == ::core::any::TypeId::of::<#related>() && __laravel_column == #foreign {
+            if __laravel_parent == ::core::any::TypeId::of::<#related>() && __laravel_columns == [#(#foreign),*] {
                 return ::core::option::Option::Some(&#static_name);
             }
         }))
