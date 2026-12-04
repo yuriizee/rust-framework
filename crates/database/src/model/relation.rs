@@ -23,7 +23,9 @@ use super::write::attributes;
 use super::{Column, CreateBuilder, Creates, Entries, Loader, ManyToMany, Model, ModelKey, Parent, QueryTable};
 use crate::Result;
 use crate::db::identifier::TableName;
-use crate::db::{AnyRow, Builder, Condition, Decode, Expr, FromRow, IntoCondition, IntoExpr, Requalify, Source};
+use crate::db::{
+    AnyRow, Builder, Condition, Decode, Expr, ExprKind, FromRow, IntoCondition, IntoExpr, Requalify, Selection, Source,
+};
 use crate::db::{Direction, SourceKind, col, exists, row_number, sub};
 
 /// The most keys that one eager-loading query binds. Larger key lists run as several queries, so
@@ -1551,11 +1553,12 @@ pub struct JoinMorph {
 pub struct Definition<P: Model, N: Model, K, S> {
     name: &'static str,
     kind: Kind<P, N, K>,
-    /// The column of the parent's table that holds the shared key.
-    parent_column: &'static str,
-    parent_key: fn(&P) -> Option<&K>,
-    /// The column of the related table that holds the shared key, or that the join table refers to.
-    related_column: &'static str,
+    /// The columns of the parent's table that hold the shared key: one, or several for a
+    /// composite key.
+    parent_columns: &'static [&'static str],
+    parent_key: fn(&P) -> Option<K>,
+    /// The columns of the related table that hold the shared key, or that the join table refers to.
+    related_columns: &'static [&'static str],
     field: fn(&mut P) -> &mut S,
     /// How a relation that holds one model picks it from many related rows.
     of_many: Option<OfMany>,
@@ -1592,8 +1595,8 @@ impl<P: Model, N: Model, K, S> fmt::Debug for Definition<P, N, K, S> {
             .debug_struct("Definition")
             .field("name", &self.name)
             .field("kind", &self.kind)
-            .field("parent_column", &self.parent_column)
-            .field("related_column", &self.related_column)
+            .field("parent_columns", &self.parent_columns)
+            .field("related_columns", &self.related_columns)
             .finish()
     }
 }
@@ -1613,23 +1616,25 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
     /// model, holds the key in the parent's `local` column.
     pub const fn has<F>(
         name: &'static str,
-        local: &'static str,
-        parent_key: fn(&P) -> Option<&K>,
+        local: &'static [&'static str],
+        parent_key: fn(&P) -> Option<K>,
         foreign: Column<N, F>,
+        foreign_columns: &'static [&'static str],
         field: fn(&mut P) -> &mut S,
     ) -> Self
     where
         F: ForeignKey<K> + IntoExpr + Clone + Send + Sync + 'static,
     {
+        let _ = foreign;
         Self {
             name,
             kind: Kind::Has {
                 fill: fill_foreign_key::<N, K, F>,
                 morph: None,
             },
-            parent_column: local,
+            parent_columns: local,
             parent_key,
-            related_column: foreign.name(),
+            related_columns: foreign_columns,
             field,
             of_many: None,
             filter: None,
@@ -1642,9 +1647,10 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
     /// the parent's `local` column.
     pub const fn morph<E, T, F>(
         name: &'static str,
-        local: &'static str,
-        parent_key: fn(&P) -> Option<&K>,
+        local: &'static [&'static str],
+        parent_key: fn(&P) -> Option<K>,
         pair: MorphPair<N, P, E, T, F>,
+        id_columns: &'static [&'static str],
         field: fn(&mut P) -> &mut S,
     ) -> Self
     where
@@ -1662,9 +1668,9 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
                     hold: pair.hold,
                 }),
             },
-            parent_column: local,
+            parent_columns: local,
             parent_key,
-            related_column: pair.id_column.name(),
+            related_columns: id_columns,
             field,
             of_many: None,
             filter: None,
@@ -1678,18 +1684,20 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
     /// `set` sets the related model on a create, like the create builder's setter.
     pub const fn belongs_to(
         name: &'static str,
-        foreign: &'static str,
-        parent_key: fn(&P) -> Option<&K>,
+        foreign: &'static [&'static str],
+        parent_key: fn(&P) -> Option<K>,
         owner: Column<N, K>,
+        owner_columns: &'static [&'static str],
         field: fn(&mut P) -> &mut S,
         set: SetParent<P, N>,
     ) -> Self {
+        let _ = owner;
         Self {
             name,
             kind: Kind::BelongsTo(set),
-            parent_column: foreign,
+            parent_columns: foreign,
             parent_key,
-            related_column: owner.name(),
+            related_columns: owner_columns,
             field,
             of_many: None,
             filter: None,
@@ -1702,17 +1710,17 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
     pub const fn belongs_to_many(
         name: &'static str,
         join: JoinTable,
-        parent: &'static str,
-        parent_key: fn(&P) -> Option<&K>,
-        related: &'static str,
+        parent: &'static [&'static str],
+        parent_key: fn(&P) -> Option<K>,
+        related: &'static [&'static str],
         field: fn(&mut P) -> &mut S,
     ) -> Self {
         Self {
             name,
             kind: Kind::BelongsToMany(join),
-            parent_column: parent,
+            parent_columns: parent,
             parent_key,
-            related_column: related,
+            related_columns: related,
             field,
             of_many: None,
             filter: None,
@@ -1742,9 +1750,9 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
                 morph,
                 filter: first.filter,
             }),
-            parent_column: first.parent_column,
+            parent_columns: first.parent_columns,
             parent_key: first.parent_key,
-            related_column: first.related_column,
+            related_columns: first.related_columns,
             field,
             of_many: None,
             filter: None,
@@ -1772,12 +1780,12 @@ impl<P, N, K, S> Definition<P, N, K, S>
 where
     P: Model,
     N: Model,
-    K: Clone + Eq + Hash + Decode + IntoExpr + Send + Sync + 'static,
+    K: RelationKey,
     S: Slot<N>,
 {
     /// Returns the parent's column that holds the shared key.
     fn parent_column(&self) -> Expr {
-        col(format!("{}.{}", P::META.table, self.parent_column))
+        columns_of(P::META.table, self.parent_columns)
     }
 
     /// Returns the related-side column that holds the parent's key.
@@ -1789,11 +1797,11 @@ where
     /// `intermediate`.
     fn through_on(&self, intermediate: &str) -> Expr {
         match &self.kind {
-            Kind::Has { .. } | Kind::BelongsTo(_) => col(format!("{}.{}", N::META.table, self.related_column)),
+            Kind::Has { .. } | Kind::BelongsTo(_) => columns_of(N::META.table, self.related_columns),
             Kind::BelongsToMany(JoinTable {
                 table, parent_column, ..
             }) => col(format!("{table}.{parent_column}")),
-            Kind::Through(_) => col(format!("{intermediate}.{}", self.related_column)),
+            Kind::Through(_) => columns_of(intermediate, self.related_columns),
         }
     }
 
@@ -1839,11 +1847,7 @@ where
                 morph,
                 ..
             }) => {
-                let on = col(format!("{table}.{related_column}")).eq(col(format!(
-                    "{}.{}",
-                    N::META.table,
-                    self.related_column
-                )));
+                let on = col(format!("{table}.{related_column}")).eq(columns_of(N::META.table, self.related_columns));
                 let query = query.join(*table, on);
                 match morph {
                     Some(JoinMorph { column, name }) => query.filter(col(format!("{table}.{column}")).eq(*name)),
@@ -1960,8 +1964,7 @@ where
         parents
             .iter()
             .filter_map(|parent| (self.parent_key)(parent))
-            .filter(|key| seen.insert(*key))
-            .cloned()
+            .filter(|key| seen.insert(key.clone()))
             .collect()
     }
 
@@ -1981,11 +1984,11 @@ where
         }
         let mut sharing: HashMap<K, usize> = HashMap::new();
         for key in parents.iter().filter_map(|parent| (self.parent_key)(parent)) {
-            *sharing.entry(key.clone()).or_default() += 1;
+            *sharing.entry(key).or_default() += 1;
         }
 
         for parent in parents {
-            let models = match (self.parent_key)(parent).cloned() {
+            let models = match (self.parent_key)(parent) {
                 Some(key) => {
                     let remaining = sharing.get_mut(&key).expect("every parent key is counted");
                     *remaining -= 1;
@@ -2031,8 +2034,9 @@ where
             .joined(on_parents(query, parents), self.intermediate())
             .retyped::<()>()
             .called_at(location);
-        grouped.select.columns = vec![through.clone().alias(THROUGH), aggregate.select()];
-        grouped.select.group_by = vec![through.clone()];
+        grouped.select.columns = K::select(&through);
+        grouped.select.columns.push(aggregate.select());
+        grouped.select.group_by = row_items(&through);
         grouped.select.order_by.clear();
         grouped.select.limit = None;
         grouped.select.offset = None;
@@ -2044,11 +2048,11 @@ where
                 .filter(through.clone().is_in(keys.iter().cloned()))
                 .filter(self.picked(Some(keys)));
             for row in chunk.into_query().select().await? {
-                rows.insert(row.try_get::<K>(THROUGH)?, row);
+                rows.insert(K::read(&row)?, row);
             }
         }
         for parent in parents {
-            let row = (self.parent_key)(parent).and_then(|key| rows.get(key));
+            let row = (self.parent_key)(parent).and_then(|key| rows.get(&key));
             aggregate
                 .put((self.field)(parent).aggregates_mut(), row)
                 .map_err(|error| error.at(location))?;
@@ -2062,7 +2066,7 @@ impl<P, N, K, S> AnyRelation<P, N> for Definition<P, N, K, S>
 where
     P: Model,
     N: Model,
-    K: Clone + Eq + Hash + Decode + IntoExpr + Send + Sync + 'static,
+    K: RelationKey,
     S: Slot<N>,
 {
     fn name(&self) -> &'static str {
@@ -2082,7 +2086,7 @@ where
         };
         let mut creates = attributes(self.condition().as_ref());
         if let Kind::Has { fill, morph } = &self.kind {
-            fill(&mut creates, self.related_column, key.clone());
+            fill(&mut creates, self.related_columns[0], key.clone());
             if let Some(morph) = morph {
                 (morph.fill)(&mut creates, morph.name);
             }
@@ -2091,7 +2095,7 @@ where
 
         query
             .filter(self.through_column().eq(key.clone()))
-            .filter(self.picked(Some(std::slice::from_ref(key))))
+            .filter(self.picked(Some(std::slice::from_ref(&key))))
     }
 
     fn load<'a>(
@@ -2203,7 +2207,7 @@ where
     fn inverse(&self) -> Option<Inverse<N, P>> {
         match &self.kind {
             Kind::Has { morph: Some(morph), .. } => Some(Inverse::MorphTo(morph.hold)),
-            Kind::Has { morph: None, .. } => N::__inverse(TypeId::of::<P>(), self.related_column)?
+            Kind::Has { morph: None, .. } => N::__inverse(TypeId::of::<P>(), single(self.related_columns)?)?
                 .downcast_ref::<&'static dyn AnyRelation<N, P>>()
                 .copied()
                 .map(Inverse::BelongsTo),
@@ -2224,11 +2228,7 @@ where
         } else {
             Source::from(format!("{} as {parent}", P::META.table))
         };
-        let on = col(format!("{parent}.{}", self.parent_column)).eq(col(format!(
-            "{}.{}",
-            N::META.table,
-            self.related_column
-        )));
+        let on = columns_of(parent, self.parent_columns).eq(columns_of(N::META.table, self.related_columns));
         let query = query.join(source, on).filter(self.condition());
         query.filter(morph.as_ref().map(MorphColumn::condition))
     }
@@ -2273,14 +2273,14 @@ async fn related_rows<N: Model, K, J: JoinItem<N>>(
     location: &'static Location<'static>,
 ) -> Result<Vec<(K, N, J)>>
 where
-    K: Clone + Decode + IntoExpr + Send + 'static,
+    K: RelationKey,
 {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
     let loaders = query.eager.clone();
     let mut rows = query.model_rows().called_at(location);
-    rows.select.columns.push(through.clone().alias(THROUGH));
+    rows.select.columns.extend(K::select(&through));
     J::__select(&mut rows.select.columns);
     let per_parent = rows.select.limit.is_some() || rows.select.offset.is_some();
 
@@ -2291,7 +2291,7 @@ where
             .filter(through.clone().is_in(keys.iter().cloned()))
             .filter(pick(keys));
         let chunk = if per_parent {
-            ranked::<N>(chunk, through.clone())
+            ranked::<N>(chunk, &through)
         } else {
             chunk
         };
@@ -2315,14 +2315,17 @@ where
 ///
 /// The query numbers the rows of each key in the query's order, then keeps the rows whose
 /// numbers are in range.
-fn ranked<N: Model>(mut query: Builder, through: Expr) -> Builder {
+fn ranked<N: Model>(mut query: Builder, through: &Expr) -> Builder {
     let limit = query.select.limit.take();
     let offset = query.select.offset.take().unwrap_or(0);
     let mut order = std::mem::take(&mut query.select.order_by);
     if order.is_empty() {
         order.extend(N::META.key.asc());
     }
-    query.select.columns.push(row_number(vec![through], order).alias(ROW));
+    query
+        .select
+        .columns
+        .push(row_number(row_items(through), order).alias(ROW));
 
     let row = col(format!("{RANKED}.{ROW}"));
     query
@@ -2341,12 +2344,89 @@ fn on_parents<P: Model, N>(query: Builder<N>, parents: &[&mut P]) -> Builder<N> 
     }
 }
 
+/// Returns the column `name` of `table`, or for several names the row value of those columns.
+fn columns_of(table: &str, names: &[&str]) -> Expr {
+    match names {
+        [name] => col(format!("{table}.{name}")),
+        names => Expr(ExprKind::Row(
+            names.iter().map(|name| col(format!("{table}.{name}"))).collect(),
+        )),
+    }
+}
+
+/// Returns the items of a row value, or the expression itself, as a `group by` or `partition by`
+/// list needs them.
+fn row_items(expr: &Expr) -> Vec<Expr> {
+    match &expr.0 {
+        ExprKind::Row(items) => items.clone(),
+        _ => vec![expr.clone()],
+    }
+}
+
+/// The only name of `names`, or `None` for several.
+fn single(names: &'static [&'static str]) -> Option<&'static str> {
+    match names {
+        [name] => Some(name),
+        _ => None,
+    }
+}
+
+/// The key that a relation's parent and related rows share: one column's value, or a tuple of
+/// the values of several columns for a composite key.
+#[doc(hidden)]
+pub trait RelationKey: Clone + Eq + Hash + IntoExpr + Send + Sync + 'static {
+    /// Returns the selections of `through`, the related rows' key, under the aliases that
+    /// [`RelationKey::read`] reads.
+    fn select(through: &Expr) -> Vec<Selection>;
+
+    /// Reads the key that [`RelationKey::select`] selected from `row`.
+    fn read(row: &AnyRow) -> Result<Self>;
+}
+
+impl<K: Clone + Eq + Hash + Decode + IntoExpr + Send + Sync + 'static> RelationKey for K {
+    fn select(through: &Expr) -> Vec<Selection> {
+        vec![through.clone().alias(THROUGH)]
+    }
+
+    fn read(row: &AnyRow) -> Result<Self> {
+        row.try_get(THROUGH)
+    }
+}
+
+macro_rules! composite_relation_keys {
+    ($(($($item:ident $index:tt),+))+) => { $(
+        impl<$($item: Clone + Eq + Hash + Decode + IntoExpr + Send + Sync + 'static),+> RelationKey for ($($item,)+) {
+            fn select(through: &Expr) -> Vec<Selection> {
+                row_items(through)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, item)| item.alias(format!("{THROUGH}_{index}")))
+                    .collect()
+            }
+
+            fn read(row: &AnyRow) -> Result<Self> {
+                Ok(($(row.try_get::<$item>(format!("{THROUGH}_{}", $index).as_str())?,)+))
+            }
+        }
+    )+ };
+}
+
+composite_relation_keys! {
+    (A 0, B 1)
+    (A 0, B 1, C 2)
+    (A 0, B 1, C 2, D 3)
+    (A 0, B 1, C 2, D 3, E 4)
+    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+}
+
 /// A related model with the parent key it was found by, and its join row.
 struct Related<K, N, J>(K, N, J);
 
-impl<K: Decode, N: Model, J: JoinItem<N>> FromRow for Related<K, N, J> {
+impl<K: RelationKey, N: Model, J: JoinItem<N>> FromRow for Related<K, N, J> {
     fn from_row(row: &AnyRow) -> Result<Self> {
-        Ok(Self(row.try_get(THROUGH)?, N::from_row(row)?, J::__decode(row)?))
+        Ok(Self(K::read(row)?, N::from_row(row)?, J::__decode(row)?))
     }
 
     fn __read_from(&mut self, connection: &Arc<str>) {

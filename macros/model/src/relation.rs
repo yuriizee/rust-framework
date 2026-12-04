@@ -780,7 +780,7 @@ impl Relation {
         let field = quote!(|__laravel_model| &mut __laravel_model.#ident);
         let key_of = |column: &Column| {
             let ident = &column.ident;
-            quote!(|__laravel_model| ::laravel::model::ForeignKey::key(&__laravel_model.#ident))
+            quote!(|__laravel_model| ::laravel::model::ForeignKey::key(&__laravel_model.#ident).cloned())
         };
 
         Ok(match self.kind {
@@ -793,9 +793,10 @@ impl Relation {
                 quote! {
                     #definition::belongs_to(
                         #name,
-                        #foreign_name,
+                        &[#foreign_name],
                         #parent_key,
                         #owner,
+                        &[(#owner).name()],
                         #field,
                         |__laravel_create, __laravel_parent| {
                             __laravel_create.belongs_to(
@@ -833,13 +834,13 @@ impl Relation {
                         };
                         quote! {
                             ::laravel::model::Definition::<#model, #related, #local_ty, #ty>::morph(
-                                #name, #local_name, #parent_key, #pair, #field,
+                                #name, &[#local_name], #parent_key, #pair, &[#pair.id_column.name()], #field,
                             )
                         }
                     }
                     None => quote! {
                         ::laravel::model::Definition::<#model, #related, #local_ty, #ty>::has(
-                            #name, #local_name, #parent_key, #related::#foreign, #field,
+                            #name, &[#local_name], #parent_key, #related::#foreign, &[#related::#foreign.name()], #field,
                         )
                     },
                 }
@@ -897,9 +898,9 @@ impl Relation {
                     ::laravel::model::Definition::<#model, #related, <#model as #model_trait>::Key, #ty>::belongs_to_many(
                         #name,
                         #table,
-                        <#model as #model_trait>::META.key.name(),
-                        |__laravel_model| ::core::option::Option::Some(&__laravel_model.#key_ident),
-                        <#related as #model_trait>::META.key.name(),
+                        &[<#model as #model_trait>::META.key.name()],
+                        |__laravel_model| ::core::option::Option::Some(::core::clone::Clone::clone(&__laravel_model.#key_ident)),
+                        &[<#related as #model_trait>::META.key.name()],
                         #field,
                     )
                 }
