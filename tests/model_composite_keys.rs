@@ -5,7 +5,6 @@ use laravel::model::{BelongsTo, HasMany, HasOne, ModelNotFound, create, model, u
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 
-/// Ids are numbered per tenant, so a product is `(id, tenant_id)`.
 #[model]
 pub struct Product {
     #[key]
@@ -17,7 +16,6 @@ pub struct Product {
     pub updated_at: Timestamp,
 }
 
-/// A key of five columns, as a log table may have.
 #[model(table = "audit_entries")]
 pub struct AuditEntry {
     #[key]
@@ -117,7 +115,6 @@ async fn create_tables() -> laravel::Result<()> {
         .await
 }
 
-/// Two tenants each have a product with id 1.
 async fn two_tenants() -> laravel::Result<(Product, Product)> {
     let first = create!(Product {
         id: 1,
