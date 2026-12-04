@@ -375,7 +375,7 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
-        key: &Column,
+        key: Option<&Column>,
         relations: &[Self],
     ) -> syn::Result<(TokenStream, TokenStream, TokenStream)> {
         let Self {
@@ -831,6 +831,71 @@ impl Relation {
         Ok(Some((foreign, owner)))
     }
 
+    /// For a `#[has_one]` or `#[has_many]` relation with a composite key, this model's local key
+    /// columns and the related model's foreign key fields, pair by pair, or `None` for a relation
+    /// with a key of one column.
+    fn composite_has<'a>(&self, columns: &'a [Column]) -> syn::Result<Option<(Vec<&'a Column>, Vec<Ident>)>> {
+        let (local, foreign) = match (self.list("local_key"), self.list("foreign_key")) {
+            (None, None) => return Ok(None),
+            (Some(local), Some(foreign)) => (local, foreign),
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &self.ident,
+                    format!(
+                        "a `#[{}]` with a composite key lists its columns in both `local_key = [..]` and \
+                         `foreign_key = [..]`, pair by pair",
+                        self.kind.attribute()
+                    ),
+                ));
+            }
+        };
+        if local.len() != foreign.len() {
+            return Err(syn::Error::new_spanned(
+                &self.ident,
+                "`local_key` and `foreign_key` list the same number of columns, pair by pair",
+            ));
+        }
+        if local.len() < 2 || local.len() > 8 {
+            return Err(syn::Error::new_spanned(
+                &self.ident,
+                "a composite key lists two to eight columns; name one column as `local_key = \"..\"`",
+            ));
+        }
+        if self.of_many.is_some() {
+            return Err(syn::Error::new_spanned(&self.ident, COMPOSITE_UNSUPPORTED));
+        }
+        let local = local
+            .iter()
+            .map(|name| {
+                columns
+                    .iter()
+                    .find(|column| column.ident.unraw() == name.value())
+                    .ok_or_else(|| syn::Error::new_spanned(name, format!("no field is named `{}`", name.value())))
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
+        let foreign = foreign
+            .iter()
+            .map(syntax::field_ident)
+            .collect::<syn::Result<Vec<_>>>()?;
+
+        Ok(Some((local, foreign)))
+    }
+
+    /// Whether the relation lists several key columns.
+    pub(crate) fn is_composite(&self) -> bool {
+        !self.lists.is_empty()
+    }
+
+    /// Whether a model with a composite key can declare this relation: a `#[belongs_to]`, which
+    /// refers to another model's key, or a `#[has_one]` or `#[has_many]` that lists its columns.
+    pub(crate) fn composite_supported(&self) -> bool {
+        match self.kind {
+            Kind::BelongsTo => true,
+            Kind::HasOne | Kind::HasMany => self.is_composite() && self.of_many.is_none(),
+            _ => false,
+        }
+    }
+
     /// For a `#[belongs_to]` relation with a composite key, the function that reads the parent's
     /// key from its foreign key fields, or `None` when one of them holds none.
     fn composite_parent_key(model: &Ident, foreign: &[&Column]) -> TokenStream {
@@ -896,7 +961,7 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
-        key: &Column,
+        key: Option<&Column>,
         relations: &[Self],
     ) -> syn::Result<TokenStream> {
         let mut definition = self.constructor(model, columns, key, relations)?;
@@ -923,7 +988,7 @@ impl Relation {
         &self,
         model: &Ident,
         columns: &[Column],
-        key: &Column,
+        key: Option<&Column>,
         relations: &[Self],
     ) -> syn::Result<TokenStream> {
         let Self { ident, ty, related, .. } = self;
@@ -981,6 +1046,21 @@ impl Relation {
                     )
                 }
             }
+            Kind::HasOne | Kind::HasMany if let Some((local, foreign)) = self.composite_has(columns)? => {
+                let local_names = local.iter().map(|column| &column.name);
+                let local_tys = local.iter().map(|column| &column.ty);
+                let parent_key = Self::composite_parent_key(model, &local);
+                quote! {
+                    ::laravel::model::Definition::<#model, #related, (#(#local_tys,)*), #ty>::has_columns(
+                        #name,
+                        &[#(#local_names),*],
+                        #parent_key,
+                        (#(#related::#foreign,)*),
+                        &[#(#related::#foreign.name()),*],
+                        #field,
+                    )
+                }
+            }
             Kind::HasOne | Kind::HasMany | Kind::MorphOne | Kind::MorphMany => {
                 let local = match self.option("local_key") {
                     Some(local) => columns
@@ -989,7 +1069,13 @@ impl Relation {
                         .ok_or_else(|| {
                             syn::Error::new_spanned(local, format!("no field is named `{}`", local.value()))
                         })?,
-                    None => key,
+                    None => key.ok_or_else(|| {
+                        syn::Error::new_spanned(
+                            &self.ident,
+                            "a model with a composite key lists its columns in `local_key = [..]` and the related \
+                             model's in `foreign_key = [..]`, pair by pair",
+                        )
+                    })?,
                 };
                 let foreign = match self.option("foreign_key") {
                     Some(foreign) => syntax::field_ident(foreign)?,
@@ -1064,7 +1150,9 @@ impl Relation {
                     _ => self.join_table(&foreign_join_key, &related_join_key, &parent, &related_name)?,
                 };
                 let model_trait = quote!(::laravel::model::Model);
-                let key_ident = &key.ident;
+                let key_ident = &key
+                    .ok_or_else(|| syn::Error::new_spanned(&self.ident, COMPOSITE_UNSUPPORTED))?
+                    .ident;
                 quote! {
                     ::laravel::model::Definition::<#model, #related, <#model as #model_trait>::Key, #ty>::belongs_to_many(
                         #name,
@@ -1129,7 +1217,7 @@ impl Relation {
         columns: &[Column],
     ) -> syn::Result<Option<(TokenStream, TokenStream)>> {
         // A relation that picks one of many rows doesn't say which rows a parent owns.
-        if self.kind == Kind::MorphTo || self.of_many.is_some() || self.composite(columns)?.is_some() {
+        if self.kind == Kind::MorphTo || self.of_many.is_some() || self.is_composite() {
             return Ok(None);
         }
         let field = self.ident.unraw().to_string();
@@ -1244,6 +1332,10 @@ impl Relation {
 /// A relation attribute's options, each with its value.
 type Options = Vec<(String, LitStr)>;
 
+/// The error for a relation that a composite key doesn't support yet.
+pub(crate) const COMPOSITE_UNSUPPORTED: &str = "a composite key supports `#[belongs_to]`, `#[has_one]`, and `#[has_many]` \
+     relations that list their columns, without `of_many`, `latest_of_many`, or `oldest_of_many`";
+
 /// A relation attribute's options whose values are lists of column names.
 type Lists = Vec<(String, Vec<LitStr>)>;
 
@@ -1338,10 +1430,16 @@ impl Attribute {
             }
             let value = meta.value()?;
             if value.peek(syn::token::Bracket) {
-                if kind != Kind::BelongsTo || !["foreign_key", "owner_key"].contains(&option.as_str()) {
+                let lists = match kind {
+                    Kind::BelongsTo => ["foreign_key", "owner_key"].as_slice(),
+                    Kind::HasOne | Kind::HasMany => ["foreign_key", "local_key"].as_slice(),
+                    _ => &[],
+                };
+                if !lists.contains(&option.as_str()) {
                     return Err(meta.error(format!(
-                        "`{option}` names one column here; only a `#[belongs_to]` relation's `foreign_key` and \
-                         `owner_key` take a list of columns, for a composite key"
+                        "`{option}` names one column here; only the `foreign_key` and `owner_key` of a \
+                         `#[belongs_to]`, and the `foreign_key` and `local_key` of a `#[has_one]` or `#[has_many]`, \
+                         take a list of columns, for a composite key"
                     )));
                 }
                 let content;

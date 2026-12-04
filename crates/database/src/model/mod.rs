@@ -83,7 +83,7 @@ pub use self::relation::__Counts;
 #[doc(hidden)]
 pub use self::relation::{
     __BelongsTo, __Has, __HasMany, __PicksOrOwns, __Reaches, __ReachesRows, __RelationMethod, __hop, __load,
-    __method_id, __same_parent, AnyRelation, Definition, Hop, Inverse, JoinMorph, JoinTable, OfMany,
+    __method_id, __same_parent, AnyRelation, Definition, ForeignColumns, Hop, Inverse, JoinMorph, JoinTable, OfMany,
 };
 pub use self::relation::{
     Eager, ForeignKey, IntoAggregate, IntoCount, IntoEager, IntoHas, ModelList, Relation, RelationQuery,

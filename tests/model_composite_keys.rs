@@ -1,6 +1,6 @@
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
-use laravel::model::{BelongsTo, ModelNotFound, create, model, update};
+use laravel::model::{BelongsTo, HasMany, HasOne, ModelNotFound, create, model, update};
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 
@@ -40,6 +40,10 @@ pub struct ProductType {
     #[key]
     pub id: i64,
     pub name: String,
+    #[has_many(local_key = ["tenant_id", "id"], foreign_key = ["tenant_id", "product_type_id"])]
+    pub order_details: HasMany<OrderDetail>,
+    #[has_one(local_key = ["tenant_id", "id"], foreign_key = ["note_tenant_id", "note_type_id"])]
+    pub note: HasOne<Option<OrderDetail>>,
 }
 
 /// An order line, which refers to its product type through the tenant and the type's id, so it
@@ -326,6 +330,73 @@ async fn create_sets_every_foreign_key_column() -> laravel::Result<()> {
             ProductType::find((3, 1)).await?.map(|kind| kind.name),
             Some("Consulting".to_owned())
         );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn has_many_matches_every_key_column() -> laravel::Result<()> {
+    let app = app();
+    app.scope(async || {
+        create_tables().await?;
+        product_types().await?;
+        for (tenant_id, product_type_id) in [(1, 1), (2, 1), (2, 1), (2, 2)] {
+            create!(OrderDetail {
+                tenant_id,
+                product_type_id
+            })
+            .await?;
+        }
+        create!(OrderDetail {
+            tenant_id: 2,
+            product_type_id: 2,
+            note_tenant_id: 1,
+            note_type_id: 1
+        })
+        .await?;
+
+        let types = ProductType::query()
+            .with(ProductType::order_details)
+            .with(ProductType::note)
+            .order_by(ProductType::tenant_id)
+            .order_by(ProductType::id)
+            .get()
+            .await?;
+        let details: Vec<Vec<i64>> = types
+            .iter()
+            .map(|kind| kind.order_details.iter().map(|detail| detail.id).collect())
+            .collect();
+        assert_eq!(details, [vec![1], vec![2, 3], vec![4, 5]]);
+        let notes: Vec<Option<i64>> = types
+            .iter()
+            .map(|kind| kind.note.as_ref().map(|note| note.id))
+            .collect();
+        assert_eq!(notes, [Some(5), None, None]);
+
+        let counts: Vec<u64> = ProductType::query()
+            .with_count(ProductType::order_details)
+            .order_by(ProductType::tenant_id)
+            .order_by(ProductType::id)
+            .get()
+            .await?
+            .iter()
+            .map(|kind| kind.order_details.count())
+            .collect();
+        assert_eq!(counts, [1, 2, 2]);
+        let busy = ProductType::query()
+            .has_where(ProductType::order_details, OrderDetail::id.gt(2))
+            .order_by(ProductType::tenant_id)
+            .order_by(ProductType::id)
+            .pluck(ProductType::name)
+            .await?;
+        assert_eq!(busy, ["Software", "Services"]);
+
+        let software = ProductType::find((2, 1)).await?.unwrap();
+        assert_eq!(software.order_details().count().await?, 2);
+        let detail = create!(software.order_details() {}).await?;
+        assert_eq!((detail.tenant_id, detail.product_type_id), (2, 1));
+        assert_eq!(software.order_details().count().await?, 3);
         Ok(())
     })
     .await

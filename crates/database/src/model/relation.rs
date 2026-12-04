@@ -1278,7 +1278,7 @@ enum Kind<P: Model, N: Model, K> {
     /// `fill` puts the key into the values of a related row, as the column's type. The related
     /// table of a `#[morph_one]` or `#[morph_many]` relation also has a type column, `morph`.
     Has {
-        fill: fn(&mut Entries<N>, &'static str, K),
+        fill: fn(&mut Entries<N>, &'static [&'static str], K),
         morph: Option<MorphColumn<P, N>>,
     },
     /// The parent's column holds the related row's key. The function sets the parent on a
@@ -1433,11 +1433,55 @@ fn reserved_alias() -> String {
     format!("laravel_reserved_{}", ALIASES.fetch_add(1, Ordering::Relaxed))
 }
 
-fn fill_foreign_key<N, K, F>(entries: &mut Entries<N>, column: &'static str, key: K)
+fn fill_foreign_key<N, K, F>(entries: &mut Entries<N>, columns: &'static [&'static str], key: K)
 where
     F: ForeignKey<K> + IntoExpr + Clone + Send + Sync + 'static,
 {
-    entries.put(column, F::__from_key(key));
+    entries.put(columns[0], F::__from_key(key));
+}
+
+fn fill_foreign_columns<N, K, C: ForeignColumns<N, K>>(
+    entries: &mut Entries<N>,
+    columns: &'static [&'static str],
+    key: K,
+) {
+    C::__put(key, &mut |index, expr, value| {
+        entries.put_expr(columns[index], expr, Some(value))
+    });
+}
+
+/// The foreign key columns of a related model that hold a composite key, as a tuple of columns
+/// whose fields each hold one item of the key, or `Option` of it.
+#[doc(hidden)]
+pub trait ForeignColumns<N, K>: Copy {
+    /// Passes the value of each column for `key`, by its position in the tuple, to `put`.
+    fn __put(key: K, put: &mut dyn FnMut(usize, Expr, Arc<dyn Any + Send + Sync>));
+}
+
+macro_rules! foreign_columns {
+    ($(($($field:ident $item:ident $index:tt),+))+) => { $(
+        impl<N, $($item,)+ $($field),+> ForeignColumns<N, ($($item,)+)> for ($(Column<N, $field>,)+)
+        where
+            $($field: ForeignKey<$item> + IntoExpr + Clone + Send + Sync + 'static,)+
+        {
+            fn __put(key: ($($item,)+), put: &mut dyn FnMut(usize, Expr, Arc<dyn Any + Send + Sync>)) {
+                $(
+                    let value = $field::__from_key(key.$index);
+                    put($index, value.clone().into_expr(), Arc::new(value));
+                )+
+            }
+        }
+    )+ };
+}
+
+foreign_columns! {
+    (F0 A 0, F1 B 1)
+    (F0 A 0, F1 B 1, F2 C 2)
+    (F0 A 0, F1 B 1, F2 C 2, F3 D 3)
+    (F0 A 0, F1 B 1, F2 C 2, F3 D 3, F4 E 4)
+    (F0 A 0, F1 B 1, F2 C 2, F3 D 3, F4 E 4, F5 F 5)
+    (F0 A 0, F1 B 1, F2 C 2, F3 D 3, F4 E 4, F5 F 5, F6 G 6)
+    (F0 A 0, F1 B 1, F2 C 2, F3 D 3, F4 E 4, F5 F 5, F6 G 6, F7 H 7)
 }
 
 /// The table that links the rows of a `#[belongs_to_many]` relation.
@@ -1630,6 +1674,36 @@ impl<P: Model, N: Model, K, S> Definition<P, N, K, S> {
             name,
             kind: Kind::Has {
                 fill: fill_foreign_key::<N, K, F>,
+                morph: None,
+            },
+            parent_columns: local,
+            parent_key,
+            related_columns: foreign_columns,
+            field,
+            of_many: None,
+            filter: None,
+            related: PhantomData,
+        }
+    }
+
+    /// Declares a `#[has_one]` or `#[has_many]` relation with a composite key, where the related
+    /// model's `foreign` columns hold the values of the parent's `local` columns, pair by pair.
+    pub const fn has_columns<C>(
+        name: &'static str,
+        local: &'static [&'static str],
+        parent_key: fn(&P) -> Option<K>,
+        foreign: C,
+        foreign_columns: &'static [&'static str],
+        field: fn(&mut P) -> &mut S,
+    ) -> Self
+    where
+        C: ForeignColumns<N, K>,
+    {
+        let _ = foreign;
+        Self {
+            name,
+            kind: Kind::Has {
+                fill: fill_foreign_columns::<N, K, C>,
                 morph: None,
             },
             parent_columns: local,
@@ -2112,7 +2186,7 @@ where
         };
         let mut creates = attributes(self.condition().as_ref());
         if let Kind::Has { fill, morph } = &self.kind {
-            fill(&mut creates, self.related_columns[0], key.clone());
+            fill(&mut creates, self.related_columns, key.clone());
             if let Some(morph) = morph {
                 (morph.fill)(&mut creates, morph.name);
             }

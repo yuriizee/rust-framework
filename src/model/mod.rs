@@ -46,10 +46,10 @@ pub use laravel_database::model::{
     __fresh, __hop, __insert, __is, __key, __load, __method_id, __morph_pair, __prefixed_bytes, __prefixed_len,
     __prefixed_names, __query, __refresh, __require_columns, __same_parent, __serde, __stamp, __update_or_create,
     __update_values, __upsert, __value, AnyRelation, Assignments, Children, ColumnsOf, CreateBuilder, Decrement,
-    Definition, Embed, FillRef, FillTarget, Hop, Increment, Inverse, IsMorphQuery, JoinColumn, JoinItem, JoinMorph,
-    JoinMorphField, JoinMorphPath, JoinRows, JoinTable, MassUpdateBuilder, MorphField, MorphPair, MorphParent,
-    MorphShared, MorphSlot, MorphToRelation, Null, OfMany, Parent, ParentCell, ParentQuery, QueryTable, RelationKeys,
-    Scope, SerdeRename, Shared, Slot, UpdateBuilder, Updates, Variant, joined,
+    Definition, Embed, FillRef, FillTarget, ForeignColumns, Hop, Increment, Inverse, IsMorphQuery, JoinColumn,
+    JoinItem, JoinMorph, JoinMorphField, JoinMorphPath, JoinRows, JoinTable, MassUpdateBuilder, MorphField, MorphPair,
+    MorphParent, MorphShared, MorphSlot, MorphToRelation, Null, OfMany, Parent, ParentCell, ParentQuery, QueryTable,
+    RelationKeys, Scope, SerdeRename, Shared, Slot, UpdateBuilder, Updates, Variant, joined,
 };
 #[doc(inline)]
 pub use laravel_database::model::{

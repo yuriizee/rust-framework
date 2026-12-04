@@ -129,6 +129,15 @@ If the foreign key or parent key uses a non-default column name, override them w
 pub authored_posts: HasMany<Post>,
 ```
 
+When the key spans several columns, as on a model with a composite key, list the columns of both sides pair by pair. A product type numbered per tenant reaches its order lines through the tenant and its id:
+
+```rust
+#[has_many(local_key = ["tenant_id", "id"], foreign_key = ["tenant_id", "product_type_id"])]
+pub order_details: HasMany<OrderDetail>,
+```
+
+`#[has_one]` takes the same lists. A model with a composite key declares its `#[has_one]` and `#[has_many]` relations this way, and doesn't yet support `of_many` or the other kinds of relations.
+
 <a name="belongs-to"></a>
 ### Belongs to
 

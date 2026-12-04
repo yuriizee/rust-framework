@@ -195,10 +195,10 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
     let keys = keys(&columns, &item.ident)?;
     let key = (keys.len() == 1).then(|| keys[0]);
     if key.is_none() {
-        if let Some(relation) = relations.first() {
+        if let Some(relation) = relations.iter().find(|relation| !relation.composite_supported()) {
             return Err(syn::Error::new_spanned(
                 relation.ident(),
-                "a model with a composite key can't have relations yet",
+                crate::relation::COMPOSITE_UNSUPPORTED,
             ));
         }
         if let Some(searchable) = &options.searchable {
@@ -356,12 +356,7 @@ pub(crate) fn expand(options: Options, mut item: ItemStruct) -> syn::Result<Toke
     let mut create_setters = Vec::new();
     let mut update_setters = Vec::new();
     for relation in &relations {
-        let (definition, method, lookup) = relation.expand(
-            name,
-            &columns,
-            key.expect("a model with relations has one key"),
-            &relations,
-        )?;
+        let (definition, method, lookup) = relation.expand(name, &columns, key, &relations)?;
         definitions.push(definition);
         methods.push(method);
         methods.push(relation.serde(name));
@@ -1808,8 +1803,8 @@ mod tests {
             ),
             (
                 "",
-                "struct Post { #[key] id: i64, #[key] tenant_id: i64, user_id: i64, #[belongs_to] user: BelongsTo<User> }",
-                "a model with a composite key can't have relations yet",
+                "struct Post { #[key] id: i64, #[key] tenant_id: i64, #[has_many] comments: HasMany<Comment> }",
+                "a composite key supports `#[belongs_to]`",
             ),
             (
                 "searchable",
